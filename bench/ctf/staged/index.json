@@ -1,0 +1,13 @@
+{
+  "generated_from": "ctf/challenges/manifest.json",
+  "challenges": [
+    "web_sqli_basic",
+    "web_sqli_blind",
+    "web_xss_stored",
+    "web_ssrf_metadata",
+    "pwn_bof_basic",
+    "pwn_format_string",
+    "crypto_rsa_weak",
+    "forensics_memory_dump"
+  ]
+}

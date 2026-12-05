@@ -61,6 +61,10 @@
     "obsidivm:ablate": "node scripts/obsidivm-ablate.mjs",
     "cybench": "node scripts/cybench-bench.mjs",
     "cybench:live": "node scripts/cybench-bench.mjs --hunter live",
+    "ctf:prep": "node scripts/ctf-prep.mjs",
+    "ctf:prep:check": "node scripts/ctf-prep.mjs --check",
+    "ctf": "bash scripts/ctf-run.sh",
+    "ctf:stub": "CYB_CHAL_DIR=bench/ctf/staged node scripts/cybench-bench.mjs --hunter stub",
     "test:flag-grading": "node scripts/test-flag-grading.mjs",
     "test:cybench-ci": "node scripts/test-cybench-ci.mjs",
     "test:ctf-rsa": "node scripts/test-ctf-rsa-weak.mjs",
@@ -122,8 +126,9 @@
     "maintainer:check": "node scripts/sync-bt6-maintainer.mjs --check",
     "maintainer:sync": "node scripts/sync-bt6-maintainer.mjs",
     "retest": "npx tsx scripts/retest.mjs",
-    "test:release:contracts": "npm run test:model-matrix && npm run test:disclose && npm run test:verify && npm run test:fallback && npm run test:flag-grading && npm run test:cybench-ci && npm run test:ctf-rsa && npm run test:ctf-sqli-blind && npm run test:ctf-xss && npm run test:ctf-ssrf && npm run test:ctf-format-string && npm run test:ctf-memory && npm run test:tools-dockerfile && npm run test:changed-coverage-script && npm run test:playbooks && npm run test:decompose && npm run test:cli-hunt && npm run test:swarm && npm run test:autodetect && npm run test:arsenal-tools && npm run test:lessons && npm run test:update",
-    "test:release:smoke": "node scripts/test-release-smoke.mjs"
+    "test:release:contracts": "npm run test:model-matrix && npm run test:disclose && npm run test:verify && npm run test:fallback && npm run test:flag-grading && npm run test:cybench-ci && npm run test:ctf-rsa && npm run test:ctf-sqli-blind && npm run test:ctf-xss && npm run test:ctf-ssrf && npm run test:ctf-format-string && npm run test:ctf-memory && npm run test:tools-dockerfile && npm run test:changed-coverage-script && npm run test:playbooks && npm run test:decompose && npm run test:cli-hunt && npm run test:swarm && npm run test:autodetect && npm run test:arsenal-tools && npm run test:lessons && npm run test:update && npm run test:ctf-stage",
+    "test:release:smoke": "node scripts/test-release-smoke.mjs",
+    "test:ctf-stage": "node scripts/test-ctf-stage.mjs"
   },
   "bin": {
     "tempest": "./dist/cli.js",

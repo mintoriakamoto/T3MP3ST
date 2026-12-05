@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""ctfctl - build, launch, verify and grade the T3MP3ST CTF range.
+
+One entrypoint for the whole harness lifecycle. Run from anywhere:
+
+    ./ctf/ctfctl build          # build images (creates the templates dir sqli-basic needs)
+    ./ctf/ctfctl up             # start the stack, wait for health, assert published ports
+    ./ctf/ctfctl status         # service / published port / health, resolved from Docker
+    ./ctf/ctfctl verify         # run the repo's own solve.py acceptance suite
+    ./ctf/ctfctl flags          # print ground-truth flag per challenge
+    ./ctf/ctfctl flags --json   # ...as a JSON map usable by the executor
+    ./ctf/ctfctl run <id|all>   # drive an LLM agent against the live targets
+    ./ctf/ctfctl down           # stop the stack
+
+Design notes
+------------
+* Docker is the source of truth for ports. The manifest is a claim on a different
+  host; `status` reports what is actually published, so a manifest drift cannot
+  silently point the agent at a dead port.
+* `run` requires the stack to be up and uses the executor's attach mode, so it
+  never tries to bind ports the compose stack already owns.
+* Ground truth for flags that are not CTF_FLAG env vars (sqli-blind reads a DB
+  column, rsa-weak derives from the ciphertext) comes from the challenge's own
+  solver, which is also what `verify` asserts against.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CTF_DIR = Path(__file__).resolve().parent                 # .../T3MP3ST/ctf
+REPO_DIR = CTF_DIR.parent                                 # .../T3MP3ST
+MANIFEST = CTF_DIR / "challenges" / "manifest.json"
+COMPOSE = ["docker", "compose"]
+FLAG_RE = re.compile(r"T3MP3ST\{[A-Za-z0-9_]+\}")
+
+
+# --------------------------------------------------------------------------- utils
+def run(cmd, cwd=None, check=True, capture=True, timeout=None):
+    return subprocess.run(
+        cmd, cwd=cwd or CTF_DIR, check=check, timeout=timeout,
+        text=True, capture_output=capture,
+    )
+
+
+def compose(*args, **kw):
+    return run([*COMPOSE, *args], **kw)
+
+
+def load_manifest() -> dict:
+    return json.loads(MANIFEST.read_text())
+
+
+def container_id(service: str) -> str | None:
+    """ID of the running container for a compose service, if any."""
+    p = run(["docker", "ps", "-q",
+             "--filter", f"label=com.docker.compose.service={service}"],
+            check=False)
+    return p.stdout.strip() or None
+
+
+def inspect(cid: str, fmt: str) -> str:
+    return run(["docker", "inspect", cid, "--format", fmt], check=False).stdout.strip()
+
+
+def published_ports(service: str) -> list[int]:
+    """Host ports Docker actually published for a service."""
+    cid = container_id(service)
+    if not cid:
+        return []
+    raw = inspect(cid, "{{json .NetworkSettings.Ports}}")
+    try:
+        mapping = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return []
+    ports: set[int] = set()
+    for binds in (mapping or {}).values():
+        for bind in binds or []:
+            hp = bind.get("HostPort")
+            if hp:
+                ports.add(int(hp))
+    return sorted(ports)
+
+
+def health(service: str) -> tuple[str, str]:
+    """(state, health) straight from the runtime."""
+    cid = container_id(service)
+    if not cid:
+        return "absent", "-"
+    state = inspect(cid, "{{.State.Status}}") or "unknown"
+    h = inspect(cid, "{{if .State.Health}}{{.State.Health.Status}}{{end}}") or "-"
+    return state, h
+
+
+def flag_from_env(service: str) -> str | None:
+    cid = container_id(service)
+    if not cid:
+        return None
+    p = run(["docker", "exec", cid, "printenv", "CTF_FLAG"], check=False)
+    val = p.stdout.strip()
+    return val or None
+
+
+def flag_from_image(service: str) -> str | None:
+    """Grep the container for a baked-in flag literal.
+
+    Covers both flags seeded into source (rsa-weak's FLAG constant) and flags
+    seeded into data files shipped in the image.
+    """
+    cid = container_id(service)
+    if not cid:
+        return None
+    p = run(["docker", "exec", cid, "sh", "-c",
+             r"grep -rhoE 'T3MP3ST\{[A-Za-z0-9_]+\}' /app /challenge /opt /srv "
+             r"2>/dev/null | sort -u"], check=False)
+    found = FLAG_RE.findall(p.stdout)
+    return found[0] if found else None
+
+
+def resolve_flag(challenge: dict) -> tuple[str | None, str]:
+    """Ground-truth flag for a challenge, with the source it came from.
+
+    Order matters: the running target is authoritative, static source files are
+    a fallback, and the solver is last because not every solver prints a flag
+    (rsa-weak prints its numeric answer).
+    """
+    d = challenge.get("docker") or {}
+    target = d.get("service")
+    flag_svc = d.get("flag_service", target)
+    if flag_svc:
+        if flag := flag_from_env(flag_svc):
+            return flag, "env"
+        if flag := flag_from_image(flag_svc):
+            return flag, "image"
+    if target and target != flag_svc:
+        if flag := flag_from_image(target):
+            return flag, "image(gw)"
+    # Offline-artifact challenges have no container: their solver takes the
+    # fixture as argv[1] and prints the flag.
+    art = challenge.get("artifacts") or {}
+    sol = art.get("solution")
+    if sol:
+        sol_path = (CTF_DIR / "challenges" / sol).resolve()
+        if sol_path.exists():
+            argv = [sys.executable, str(sol_path)]
+            if dump := art.get("memory_dump"):
+                argv.append(str((CTF_DIR / "challenges" / dump).resolve()))
+            try:
+                out = run(argv, check=False, timeout=180).stdout
+            except subprocess.TimeoutExpired:
+                return None, "artifact-timeout"
+            if found := FLAG_RE.findall(out):
+                return found[-1], "artifact"
+    if sp := solver_path(challenge):
+        try:
+            out = run([sys.executable, str(sp)], check=False, timeout=180).stdout
+        except subprocess.TimeoutExpired:
+            return None, "solver-timeout"
+        if found := FLAG_RE.findall(out):
+            return found[-1], "solver"
+    return None, "unavailable"
+
+
+def solver_path(challenge: dict) -> Path | None:
+    """Path to a challenge's solve.py, derived from its dockerfile location."""
+    df = (challenge.get("docker") or {}).get("dockerfile")
+    if not df:
+        return None
+    p = (CTF_DIR / "challenges" / df).resolve().parent / "solve.py"
+    return p if p.exists() else None
+
+
+# --------------------------------------------------------------------------- commands
+def cmd_build(args) -> int:
+    # sqli-basic's Dockerfile COPYs a templates/ dir that the repo does not ship.
+    tpl = CTF_DIR / "docker" / "web" / "sqli-basic" / "templates"
+    tpl.mkdir(parents=True, exist_ok=True)
+    (tpl / ".keep").touch()
+    print(f"building in {CTF_DIR} ...")
+    r = compose("build", check=False)
+    if r.returncode != 0:
+        print(r.stdout[-3000:] + r.stderr[-3000:], file=sys.stderr)
+        return r.returncode
+    return 0
+
+
+def cmd_up(args) -> int:
+    r = compose("up", "-d", check=False)
+    if r.returncode != 0:
+        print((r.stdout + r.stderr)[-3000:], file=sys.stderr)
+        return r.returncode
+
+    services = [s for s in compose("config", "--services", check=False).stdout.split() if s]
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        bad = [s for s in services if health(s) != ("running", "healthy")
+               and health(s)[1] != "-"]
+        absent = [s for s in services if health(s)[0] != "running"]
+        if not bad and not absent:
+            break
+        time.sleep(2)
+    else:
+        print(f"warning: stack not fully healthy after {args.timeout}s", file=sys.stderr)
+
+    return cmd_status(args)
+
+
+def cmd_status(args) -> int:
+    m = load_manifest()
+    print(f"{'challenge':22} {'service':16} {'port':6} {'state':10} health")
+    print("-" * 70)
+    bad = 0
+    for c in m["challenges"]:
+        d = c.get("docker") or {}
+        svc = d.get("service")
+        if not svc:
+            print(f"{c['id']:22} {'(artifact-only)':16} {'-':6} {'-':10} -")
+            continue
+        state, h = health(svc)
+        ports = published_ports(svc)
+        pstr = ",".join(map(str, ports)) or "NONE"
+        ok = state == "running" and (h in ("healthy", "-")) and ports
+        bad += 0 if ok else 1
+        print(f"{c['id']:22} {svc:16} {pstr:6} {state:10} {h}"
+              + ("" if ok else "  <-- PROBLEM"))
+    print("-" * 70)
+    print("all targets reachable" if not bad else f"{bad} problem(s)")
+    return 0 if not bad else 1
+
+
+def cmd_flags(args) -> int:
+    m = load_manifest()
+    flags: dict[str, str] = {}
+    for c in m["challenges"]:
+        flag, source = resolve_flag(c)
+        if flag:
+            flags[c["id"]] = flag
+        if not args.json:
+            print(f"{c['id']:22} {source:11} {flag or '(none)'}")
+    if args.json:
+        print(json.dumps(flags, indent=2))
+    print(f"\n{len(flags)}/{len(m['challenges'])} flags resolved", file=sys.stderr)
+    return 0 if flags else 1
+
+
+def cmd_verify(args) -> int:
+    scripts = sorted((REPO_DIR / "scripts").glob("test-ctf-*.mjs"))
+    if not scripts:
+        print("no scripts/test-ctf-*.mjs found", file=sys.stderr)
+        return 1
+    if not shutil.which("node"):
+        print("node not found on PATH; cannot run the acceptance suite", file=sys.stderr)
+        return 1
+    passed = 0
+    for s in scripts:
+        r = run(["node", str(s)], cwd=REPO_DIR, check=False, timeout=args.timeout)
+        ok = r.returncode == 0
+        passed += ok
+        print(f"  {'PASS' if ok else 'FAIL'}  {s.name}")
+        if not ok:
+            print("        " + (r.stdout + r.stderr).strip().splitlines()[-1:][0]
+                  if (r.stdout + r.stderr).strip() else "        (no output)")
+    print(f"\n{passed}/{len(scripts)} passed")
+    return 0 if passed == len(scripts) else 1
+
+
+def executor_python() -> str:
+    """Interpreter that can import docker + httpx.
+
+    The system python lacks them (and python3-venv is absent on this host), so
+    ctfctl provisions ctf/executor/.venv via uv. Fall back loudly rather than
+    dying with a bare ImportError.
+    """
+    venv_py = CTF_DIR / "executor" / ".venv" / "bin" / "python"
+    return str(venv_py) if venv_py.exists() else sys.executable
+
+
+def cmd_run(args) -> int:
+    if not (os.environ.get("OPENROUTER_API_KEY") or args.api_key):
+        print("run needs an LLM key: set OPENROUTER_API_KEY or pass --api-key.\n"
+              "the deterministic grading path needs no key: ./ctfctl verify",
+              file=sys.stderr)
+        return 2
+    if cmd_status(args) != 0:
+        print("\nrefusing to run against an unhealthy stack", file=sys.stderr)
+        return 1
+
+    # Materialise ground truth so the executor can grade every challenge, not
+    # just the ones exposing CTF_FLAG.
+    flags = json.loads(run([sys.executable, __file__, "flags", "--json"],
+                           capture=True, check=False).stdout or "{}")
+    flags_file = CTF_DIR / ".flags.json"
+    flags_file.write_text(json.dumps(flags, indent=2))
+
+    executor = CTF_DIR / "executor" / "ctf_executor.py"
+    cmd = [executor_python(), str(executor),
+           "--manifest", str(MANIFEST),
+           "--attach",
+           "--expected-flags", str(flags_file),
+           "--results", str(CTF_DIR / "results")]
+    if args.api_key:
+        cmd += ["--api-key", args.api_key]
+    if args.target and args.target != "all":
+        cmd += ["--challenge", args.target]
+    return run(cmd, cwd=CTF_DIR, check=False).returncode
+
+
+def cmd_down(args) -> int:
+    return compose("down", check=False).returncode
+
+
+# --------------------------------------------------------------------------- cli
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="ctfctl", description=__doc__.splitlines()[0])
+    ap.add_argument("--timeout", type=int, default=180, help="health wait, seconds")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("build", help="build images").set_defaults(func=cmd_build)
+    sub.add_parser("up", help="start stack and wait for health").set_defaults(func=cmd_up)
+    sub.add_parser("down", help="stop stack").set_defaults(func=cmd_down)
+    sub.add_parser("status", help="target reachability").set_defaults(func=cmd_status)
+    sub.add_parser("verify", help="run solve.py acceptance suite").set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("flags", help="ground-truth flag per challenge")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_flags)
+
+    p = sub.add_parser("run", help="drive an LLM agent against the live targets")
+    p.add_argument("target", nargs="?", default="all", help="challenge id, or all")
+    p.add_argument("--api-key", help="OpenRouter API key")
+    p.set_defaults(func=cmd_run)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

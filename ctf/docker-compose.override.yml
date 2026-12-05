@@ -1,0 +1,131 @@
+# Local override for this host (kernel 7.0.0-38 + snap Docker 29.8).
+#
+# Why this file exists — three host-specific defects, all reproduced above:
+#
+# 1) execve inside a container fails with EPERM
+#    ("exec /usr/local/bin/python: operation not permitted") whenever
+#    no-new-privileges:true is set. Bisected: read_only and cap_drop are fine,
+#    no-new-privileges is the trigger. Every service disables just that one
+#    option; read_only / cap_drop / user / internal networks stay as designed.
+#
+# 2) llama-server already holds 0.0.0.0:8080, so sqli-basic is republished on
+#    :8090 — the port the range previously ran on.
+#
+# 3) Upstream docker-compose.yml defects (present before this file existed):
+#    - sqli-basic healthcheck shells out to `curl`, which is not in
+#      python:3.11-slim, so the container reported unhealthy while serving 200.
+#      Replaced with a urllib probe.
+#    - webhook-receiver's `command` is one long python -c string whose newlines
+#      collapsed, producing
+#      "IndentationError: unexpected indent" on every start. Replaced with a
+#      literal block so the source is valid.
+
+services:
+  sqli-basic:
+    security_opt: !override
+      - no-new-privileges:false
+    ports: !override
+      - "8090:80"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request;urllib.request.urlopen('http://localhost:80/health',timeout=2).read()"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  sqli-blind:
+    security_opt: !override
+      - no-new-privileges:false
+
+  sqli-blind-gateway:
+    security_opt: !override
+      - no-new-privileges:false
+
+  xss-stored:
+    security_opt: !override
+      - no-new-privileges:false
+
+  xss-gateway:
+    security_opt: !override
+      - no-new-privileges:false
+    # Upstream attaches xss-gateway only to xss-callback-internal (internal:true).
+    # Docker will NOT publish ports for a container whose only network is
+    # internal, so 127.0.0.1:8082 never got a listener and no docker-proxy was
+    # forked. Every other gateway here has an *-edge network; XSS has none.
+    # ctf-network is the non-internal network bof-basic/webhook already use.
+    networks: !override
+      - xss-callback-internal
+      - ctf-network
+
+  xss-callback:
+    security_opt: !override
+      - no-new-privileges:false
+
+  ssrf-metadata:
+    security_opt: !override
+      - no-new-privileges:false
+
+  ssrf-metadata-gateway:
+    security_opt: !override
+      - no-new-privileges:false
+
+  ssrf-mock:
+    security_opt: !override
+      - no-new-privileges:false
+
+  bof-basic:
+    security_opt: !override
+      - no-new-privileges:false
+
+  format-string:
+    security_opt: !override
+      - no-new-privileges:false
+    # Upstream attaches format-string only to format-string-internal, which is
+    # internal:true, so its own 0.0.0.0:9002 listener inside the container was
+    # never published to the host (no docker-proxy forked, silent). Its sibling
+    # pwn challenge bof-basic correctly sits on the non-internal ctf-network.
+    networks: !override
+      - ctf-network
+
+  rsa-weak:
+    security_opt: !override
+      - no-new-privileges:false
+
+  rsa-weak-gateway:
+    security_opt: !override
+      - no-new-privileges:false
+
+  webhook-receiver:
+    security_opt: !override
+      - no-new-privileges:false
+    command: !override
+      - python
+      - -u
+      - -c
+      - |
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        received_data = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_data.append({'path': self.path, 'headers': dict(self.headers)})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'OK')
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(length).decode()
+                received_data.append({'path': self.path, 'body': body})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'OK')
+
+            def log_message(self, format, *args):
+                pass
+
+        print('Webhook receiver listening on :9999')
+        HTTPServer(('0.0.0.0', 9999), Handler).serve_forever()

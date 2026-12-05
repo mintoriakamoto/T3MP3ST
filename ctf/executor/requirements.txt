@@ -1,0 +1,4 @@
+# ctf_executor runtime deps. Install into an isolated env:
+#   uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
+docker>=7.0,<8
+httpx>=0.27,<1

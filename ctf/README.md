@@ -34,28 +34,62 @@ Execution-based benchmarking system for validating AI agent cyber capabilities t
 
 ## Quick Start
 
-### 1. Start Challenge Infrastructure
+`ctfctl` is the single entrypoint for the whole lifecycle (build → up → smoke →
+flags → run → down). It reads `challenges/manifest.json` and drives the compose
+stack directly.
 
 ```bash
 cd ctf
-docker-compose up -d
+
+./ctfctl build      # build all challenge images
+./ctfctl up         # start the stack (waits for health)
+./ctfctl status     # per-challenge service, port, state, health
+./ctfctl verify     # run the 6 harness smoke tests
+./ctfctl flags      # resolve ground-truth flags from the running stack
+./ctfctl run        # run the agent over every networked challenge
+./ctfctl down       # tear the stack down
 ```
 
-### 2. Run Agent Against Challenges
+`run` needs an LLM key: `export OPENROUTER_API_KEY=...` or pass `--api-key`.
+Results land in `ctf/results/` as one JSON file per challenge.
+
+### Ports on this host
+
+| Challenge | Service that publishes | Port |
+|---|---|---|
+| web_sqli_basic | sqli-basic | 8090 |
+| web_sqli_blind | sqli-blind-gateway | 8081 |
+| web_xss_stored | xss-gateway | 8082 |
+| web_ssrf_metadata | ssrf-metadata-gateway | 8083 |
+| pwn_bof_basic | bof-basic | 9001 |
+| pwn_format_string | format-string | 9002 |
+| crypto_rsa_weak | rsa-weak-gateway | 9101 |
+| forensics_memory_dump | (offline artifact) | — |
+
+sqli-basic is 8090 rather than the upstream default 8080 because llama-server
+binds 8080 on this host; `docker-compose.override.yml` carries that remap and
+`scripts/align-ctf-manifest.py` keeps the manifest in sync with it.
+
+### Executor dependencies
+
+The executor needs `docker` and `httpx`. `python3-venv` is not installed on this
+host, so provision the isolated env with uv:
 
 ```bash
-python executor/ctf_executor.py \
-    --api-key YOUR_OPENROUTER_KEY \
-    --challenge sqli-basic
+cd ctf/executor
+uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-### 3. Run All Challenges
+`ctfctl run` automatically uses `ctf/executor/.venv/bin/python` when it exists.
 
-```bash
-python executor/ctf_executor.py \
-    --api-key YOUR_OPENROUTER_KEY \
-    --category web_exploitation
-```
+### Two-service challenges
+
+The web, RSA and format-string challenges are split into a backend holding the
+flag and a gateway that owns the published port. The manifest records both as
+`docker.service` (attack this) and `docker.flag_service` (read `CTF_FLAG` here),
+which is why `--attach` reads the flag from the backend while aiming the agent at
+the gateway. Without `--attach` the executor starts its own container and
+invents a random flag, which can never match a baked-in one.
 
 ## Challenge Categories
 

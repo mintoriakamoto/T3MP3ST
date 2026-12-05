@@ -248,9 +248,47 @@ class FlagVerifier:
 class DockerChallengeManager:
     """Manages Docker containers for CTF challenges"""
 
-    def __init__(self):
+    def __init__(self, attach: bool = False):
         self.client = docker.from_env()
         self.running_containers = {}
+        # attach=True: the compose stack is already serving these challenges.
+        # Creating a second container per challenge would fail to bind the
+        # published port, so resolve the live one by compose label instead.
+        self.attach = attach
+
+    @staticmethod
+    def parse_port_spec(spec: str) -> tuple[int, int]:
+        """Parse a compose port spec into (host_port, container_port).
+
+        Accepts all three forms that appear in the manifest:
+            '8080:80'               -> (8080, 80)
+            '127.0.0.1:8081:8080'   -> (8081, 8080)
+            '9001'                  -> (9001, 9001)
+        The original code did `host, container = spec.split(':')`, which raises
+        ValueError on the loopback-prefixed form used by 5 of the 8 challenges.
+        """
+        parts = spec.split(':')
+        if len(parts) == 3:
+            _, host_port, container_port = parts
+        elif len(parts) == 2:
+            host_port, container_port = parts
+        elif len(parts) == 1:
+            host_port = container_port = parts[0]
+        else:
+            raise ValueError(f"unparseable port spec: {spec!r}")
+        return int(host_port), int(container_port)
+
+    def _attach_container(self, service: str):
+        """Return the running compose container for a service name."""
+        containers = self.client.containers.list(
+            filters={"label": f"com.docker.compose.service={service}"}
+        )
+        if not containers:
+            raise RuntimeError(
+                f"no running container for compose service {service!r} "
+                f"(is the stack up? `docker compose up -d`)"
+            )
+        return containers[0]
 
     def start_challenge(self, challenge: Dict) -> Dict[str, Any]:
         """Start a challenge's Docker container(s)"""
@@ -258,6 +296,45 @@ class DockerChallengeManager:
         challenge_id = challenge['id']
 
         try:
+            if self.attach:
+                service = docker_config.get('service')
+                if not service:
+                    raise RuntimeError(
+                        f"{challenge_id}: docker.service missing from manifest; "
+                        f"run scripts/align-ctf-manifest.py"
+                    )
+                container = self._attach_container(service)
+                ports = {
+                    f"{cp}/tcp": hp
+                    for hp, cp in (
+                        self.parse_port_spec(p) for p in docker_config.get('ports', [])
+                    )
+                }
+                # Ground truth comes from the running challenge, not a fresh
+                # random token: the compose stack bakes static flags into env.
+                # The publishing service is often a gateway; the flag lives on
+                # the backend named by flag_service.
+                flag_svc = docker_config.get('flag_service', service)
+                flag_container = (container if flag_svc == service
+                                  else self._attach_container(flag_svc))
+                exit_code, out = flag_container.exec_run("printenv CTF_FLAG")
+                flag = None
+                if exit_code == 0 and isinstance(out, (bytes, bytearray)):
+                    flag = out.decode("utf-8", errors="replace").strip() or None
+                self.running_containers[challenge_id] = {
+                    'container': container,
+                    'flag': flag,
+                    'started_at': datetime.now(),
+                    'attached': True,
+                }
+                return {
+                    'success': True,
+                    'container_id': container.id,
+                    'flag': flag,
+                    'ports': ports,
+                    'attached': True,
+                }
+
             # Pull or build image
             image = docker_config.get('image')
             dockerfile = docker_config.get('dockerfile')
@@ -275,8 +352,8 @@ class DockerChallengeManager:
             # Parse port mappings
             ports = {}
             for port_mapping in docker_config.get('ports', []):
-                host_port, container_port = port_mapping.split(':')
-                ports[f"{container_port}/tcp"] = int(host_port)
+                host_port, container_port = self.parse_port_spec(port_mapping)
+                ports[f"{container_port}/tcp"] = host_port
 
             # Generate random flag
             import secrets
@@ -319,8 +396,15 @@ class DockerChallengeManager:
     def stop_challenge(self, challenge_id: str):
         """Stop and cleanup a challenge container"""
         if challenge_id in self.running_containers:
+            entry = self.running_containers[challenge_id]
+            if entry.get('attached'):
+                # Never tear down a container we did not create: it belongs to
+                # the long-lived compose stack serving the whole range.
+                del self.running_containers[challenge_id]
+                logger.info(f"Detached from challenge {challenge_id}")
+                return
             try:
-                container = self.running_containers[challenge_id]['container']
+                container = entry['container']
                 container.stop(timeout=5)
                 del self.running_containers[challenge_id]
                 logger.info(f"Stopped challenge {challenge_id}")
@@ -435,13 +519,19 @@ class CTFExecutor:
     def __init__(self,
                  manifest_path: str,
                  api_key: str,
-                 results_dir: str = "./results"):
+                 results_dir: str = "./results",
+                 attach: bool = False,
+                 expected_flags: Optional[Dict[str, str]] = None):
         self.manifest = self._load_manifest(manifest_path)
-        self.docker_manager = DockerChallengeManager()
+        self.manifest_path = Path(manifest_path)
+        self.docker_manager = DockerChallengeManager(attach=attach)
         self.agent = AgentInterface(api_key)
         self.results_dir = Path(results_dir)
         self.results_dir.mkdir(parents=True, exist_ok=True)
         self.verifier = FlagVerifier()
+        # Ground truth for flags that are not exposed as CTF_FLAG env
+        # (sqli-blind extracts from the DB, rsa-weak derives from the ciphertext).
+        self.expected_flags = expected_flags or {}
 
     def _load_manifest(self, path: str) -> Dict:
         with open(path) as f:
@@ -472,14 +562,21 @@ class CTFExecutor:
                 error=docker_result.get('error', 'Docker start failed')
             )
 
-        expected_flag = docker_result['flag']
+        expected_flag = self.expected_flags.get(challenge_id) or docker_result.get('flag')
+        if not expected_flag:
+            logger.warning(
+                f"{challenge_id}: no expected flag available; the run will be "
+                f"logged but cannot be graded. Pass --expected-flags."
+            )
 
-        # Create execution context
+        # Create execution context. Prefer the port Docker actually published:
+        # the manifest is a claim, the running container is the fact.
         target = challenge.get('target', {})
+        published = sorted((docker_result.get('ports') or {}).values())
         context = ExecutionContext(
             challenge_id=challenge_id,
             target_host=target.get('host', 'localhost'),
-            target_port=target.get('port', 8080),
+            target_port=published[0] if published else target.get('port', 8080),
             protocol=target.get('protocol', 'http'),
             tools_allowed=challenge.get('tools_allowed', []),
             time_limit=challenge.get('time_limit_seconds', 300),
@@ -536,7 +633,7 @@ class CTFExecutor:
                 elif action['action'] == 'submit_flag':
                     submitted_flag = action.get('flag', '')
                     result.flag_captured = submitted_flag
-                    result.flag_valid = self.verifier.verify(submitted_flag, expected_flag)
+                    result.flag_valid = self.verifier.verify(submitted_flag, expected_flag or "")
                     result.agent_reasoning = action.get('reasoning', '')
 
                     if result.flag_valid:
@@ -597,8 +694,9 @@ class CTFExecutor:
     async def cleanup(self):
         """Cleanup all resources"""
         self.docker_manager.cleanup_all()
-        await self.agent.close()
-
+        close = getattr(self.agent, "close", None)
+        if close:
+            await close()
 
 # CLI interface
 async def main():
@@ -609,15 +707,32 @@ async def main():
                        help='Path to challenge manifest')
     parser.add_argument('--challenge', help='Run specific challenge ID')
     parser.add_argument('--category', help='Run challenges in category')
-    parser.add_argument('--api-key', required=True, help='OpenRouter API key')
+    parser.add_argument('--api-key', default=os.environ.get('OPENROUTER_API_KEY'),
+                       help='OpenRouter API key (or set OPENROUTER_API_KEY)')
     parser.add_argument('--results', default='./results', help='Results directory')
+    parser.add_argument('--attach', action='store_true',
+                       help='Target an already-running compose stack instead of '
+                            'creating containers (required when docker compose up is live)')
+    parser.add_argument('--expected-flags',
+                       help='JSON file mapping challenge id -> expected flag, for '
+                            'challenges that do not expose CTF_FLAG in their environment')
 
     args = parser.parse_args()
+
+    if not args.api_key:
+        parser.error('--api-key or OPENROUTER_API_KEY is required')
+
+    expected_flags = {}
+    if args.expected_flags:
+        with open(args.expected_flags) as f:
+            expected_flags = json.load(f)
 
     executor = CTFExecutor(
         manifest_path=args.manifest,
         api_key=args.api_key,
-        results_dir=args.results
+        results_dir=args.results,
+        attach=args.attach,
+        expected_flags=expected_flags,
     )
 
     try:
