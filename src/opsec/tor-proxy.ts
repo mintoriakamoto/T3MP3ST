@@ -108,7 +108,7 @@ CookieAuthentication 1
    */
   async rotateCircuit(): Promise<string> {
     try {
-      const { stdout } = await execAsync(
+      await execAsync(
         `echo 'AUTHENTICATE ""\nSIGNAL NEWNYM\nQUIT' | nc localhost ${this.config.controlPort}`
       );
       const newIP = await this.getExitIP();
