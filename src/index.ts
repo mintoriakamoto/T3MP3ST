@@ -233,7 +233,6 @@ import {
   Arsenal,
   BUILTIN_TOOLS,
   EXTERNAL_TOOLS,
-  stampSpicyBuiltin,
   hostFromTargetValue,
   scopeViolation,
   runSubprocess,
@@ -241,7 +240,7 @@ import {
 } from './arsenal/index.js';
 import { buildAdapterTools } from './arsenal/adapter-tools.js';
 import { buildPostExTools } from './arsenal/post-ex.js';
-import { ApprovalController, type ApprovalRequest } from './arsenal/approval.js';
+import { ApprovalController } from './arsenal/approval.js';
 import { TOOL_ADAPTERS } from './arsenal/catalog.js';
 import { OpsecController, createBalancedOpsecConfig } from './opsec/index.js';
 import { CommsChannel } from './comms/index.js';
